@@ -31,6 +31,7 @@ const state = createMatch(seed, params.get('difficulty') || 'pro');
 const ui = {
   dt: STEP,
   demo: false,
+  shot: Boolean(shot),
   charge: null,
   hasBall: false,
   paused: false,
@@ -64,11 +65,32 @@ function stageShot() {
   startMatch(state);
   if (shot === 'play') {
     fastForward(() => state.clock >= 75);
+    // Stage the frozen frame for composition only (score/clock untouched):
+    // spread both teams across the pitch around the ball instead of the
+    // natural right-third cluster at 01:15.
+    const pose = {
+      KAI: [-30.5, 0], REN: [-16, -8], SOL: [-13, 7.5], JUNO: [-2, -4.5],
+      VEGA: [14.5, 3], NOX: [29.5, 0], RUE: [24, 7], ASH: [22, -6],
+      MIRA: [8, -8.5], ORION: [2, 9],
+    };
+    for (const p of state.players) {
+      const spot = pose[p.name];
+      if (spot) { p.x = spot[0]; p.y = spot[1]; p.vx = 0; p.vy = 0; }
+    }
   } else if (shot === 'goal') {
     fastForward(() => state.phase === 'goal');
-    for (let i = 0; i < 42; i++) stepMatch(state, null);
+    // Only a few steps: the ball stays inside the net (further steps let
+    // it drift out past the far post). Spread a few players into the
+    // left half so the frame is not empty there.
+    for (let i = 0; i < 6; i++) stepMatch(state, null);
     drainEvents(state);
+    const pose = { REN: [-10, -6], ORION: [-6, 4.5], JUNO: [10, 9], MIRA: [14, -9.5] };
+    for (const p of state.players) {
+      const spot = pose[p.name];
+      if (spot) { p.x = spot[0]; p.y = spot[1]; }
+    }
     renderer.handleEvent(state, { type: 'goal', team: state.scorers[state.scorers.length - 1].team, x: state.ball.x, y: state.ball.y });
+    renderer.ageParticles(0.5);
   } else if (shot === 'end') {
     fastForward(() => state.phase === 'fulltime');
     for (let i = 0; i < 30; i++) stepMatch(state, null);

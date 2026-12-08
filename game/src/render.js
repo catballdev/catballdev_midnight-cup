@@ -48,23 +48,51 @@ export class Renderer {
   }
 
   layout() {
-    const pitchW = Math.min(this.width * 0.88, this.height * 1.18);
-    const pitchH = pitchW * (PITCH.halfWidth / PITCH.halfLength);
+    // Fill the landscape frame: reserve room for the scoreboard above and
+    // the crowd/hint strip below, then stretch the pitch to the remaining
+    // width. Rendering uses separate x/y scales (a mild broadcast squash);
+    // physics coordinates are untouched, and toWorld inverts the same
+    // scales so mouse clicks still land where they are drawn.
+    const top = Math.max(104, Math.min(136, this.height * 0.165));
+    const availH = Math.max(240, this.height - top - 56);
+    const pitchW = Math.min(this.width * 0.905, availH * 2.0);
+    const pitchH = Math.min(availH, pitchW / (PITCH.halfLength / PITCH.halfWidth));
+    const scaleX = pitchW / (PITCH.halfLength * 2);
+    const scaleY = pitchH / (PITCH.halfWidth * 2);
     return {
       cx: this.width / 2,
-      cy: this.height * 0.565,
-      scale: pitchW / (PITCH.halfLength * 2),
+      cy: top + pitchH / 2,
+      top,
+      scale: (scaleX + scaleY) / 2,
+      scaleX,
+      scaleY,
       pitchW,
       pitchH,
     };
   }
 
   toScreen(layout, x, y) {
-    return { x: layout.cx + x * layout.scale, y: layout.cy + y * layout.scale };
+    return { x: layout.cx + x * layout.scaleX, y: layout.cy + y * layout.scaleY };
   }
 
   toWorld(layout, sx, sy) {
-    return { x: (sx - layout.cx) / layout.scale, y: (sy - layout.cy) / layout.scale };
+    return { x: (sx - layout.cx) / layout.scaleX, y: (sy - layout.cy) / layout.scaleY };
+  }
+
+  // Advance celebration particles without drawing, so a frozen screenshot
+  // frame shows the burst already spread out instead of a single dot.
+  ageParticles(seconds) {
+    const steps = Math.max(1, Math.round(seconds * 60));
+    const dt = seconds / steps;
+    for (let i = 0; i < steps; i++) {
+      for (const pt of this.particles) {
+        pt.age += dt;
+        pt.vy += 7 * dt;
+        pt.x += pt.vx * dt;
+        pt.y += pt.vy * dt;
+      }
+    }
+    this.particles = this.particles.filter((pt) => pt.age < pt.life);
   }
 
   burst(x, y, colours, count, speed) {
@@ -105,15 +133,20 @@ export class Renderer {
     this.drawFloodlights(ctx, layout);
     this.drawPitch(ctx, layout);
     this.drawGoals(ctx, layout);
-    this.drawParticles(ctx, layout, ui.dt);
-    this.drawPlayers(ctx, layout, state, ui);
-    this.drawBall(ctx, layout, state);
-    this.drawScoreboard(ctx, state, ui);
+    // Title screen: no players or ball behind the menu, so buttons and
+    // instructions are never obscured.
+    if (state.phase !== 'title') {
+      this.drawPlayers(ctx, layout, state, ui);
+      this.drawBall(ctx, layout, state);
+    }
+    this.drawParticles(ctx, layout, ui.frozen ? 0 : ui.dt);
     if (state.banner && state.phase !== 'title') this.drawBanner(ctx, state);
     if (state.phase === 'title') this.drawTitle(ctx, layout, state, ui);
     if (state.phase === 'fulltime') this.drawFullTime(ctx, state);
+    // Scoreboard last: menu/full-time veils must never dim it.
+    this.drawScoreboard(ctx, state, ui);
     if (state.phase === 'play' && !ui.demo) this.drawHint(ctx, ui);
-    this.time += ui.dt;
+    if (!ui.frozen) this.time += ui.dt;
   }
 
   drawSky(ctx) {
@@ -151,10 +184,11 @@ export class Renderer {
   drawStands(ctx, layout, state) {
     const topY = layout.cy - layout.pitchH / 2;
     const bottomY = layout.cy + layout.pitchH / 2;
-    const standH = Math.max(46, this.height * 0.115);
+    // Crowd strips above the hoardings and below the pitch, both fully
+    // inside the frame.
     for (const band of [
-      { y: topY - standH - 14, h: standH },
-      { y: bottomY + 14, h: standH * 0.82 },
+      { y: topY - 34, h: 30 },
+      { y: bottomY + 6, h: Math.max(24, this.height - bottomY - 12) },
     ]) {
       const grad = ctx.createLinearGradient(0, band.y, 0, band.y + band.h);
       grad.addColorStop(0, '#101d38');
@@ -164,39 +198,47 @@ export class Renderer {
       ctx.fillStyle = 'rgba(120,180,255,0.16)';
       ctx.fillRect(0, band.y, this.width, 2);
     }
-    // Advertising hoardings with the cup name, like a real night final.
+    // Advertising hoardings with the cup name, inset from both edges so
+    // nothing is clipped.
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.font = '800 13px ' + FONT;
     const boards = ['MIDNIGHT CUP', 'NEON DOLPHINS', 'MIDNIGHT FOXES', 'FLOODLIGHT FINAL'];
-    const boardW = this.width / boards.length;
+    const inset = 12;
+    const boardW = (this.width - inset * 2) / boards.length;
     boards.forEach((text, i) => {
-      const x = boardW * i;
-      ctx.fillStyle = i % 2 ? 'rgba(255,46,154,0.2)' : 'rgba(25,227,255,0.18)';
-      ctx.fillRect(x + 3, topY - 13, boardW - 6, 12);
-      ctx.fillStyle = 'rgba(235,248,255,0.92)';
-      ctx.fillText(text, x + boardW / 2, topY - 6.5);
+      const x = inset + boardW * i;
+      ctx.fillStyle = i % 2 ? 'rgba(255,46,154,0.22)' : 'rgba(25,227,255,0.2)';
+      roundRect(ctx, x + 3, topY - 30, boardW - 6, 24, 6);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(235,248,255,0.95)';
+      ctx.fillText(text, x + boardW / 2, topY - 17.5);
     });
     const bounce = 0.6 + state.excitement * 2.6;
     for (const fan of this.crowd) {
-      const bandTop = fan.side === 0;
-      const yBase = bandTop ? topY - standH - 10 : bottomY + 18;
-      const ySpan = bandTop ? standH - 6 : standH * 0.82 - 6;
+      const yBase = bottomY + 9;
+      const ySpan = Math.max(8, this.height - bottomY - 20);
       const x = fan.u * this.width;
-      const y = yBase + fan.v * ySpan + Math.sin(this.time * 5 + fan.phase) * bounce * fan.v;
+      const y = yBase + fan.v * ySpan + Math.sin(this.time * 5 + fan.phase) * bounce * fan.v * 0.4;
       ctx.globalAlpha = 0.5 + fan.v * 0.5;
       ctx.fillStyle = fan.hue;
-      ctx.fillRect(x, y, fan.size, fan.size);
+      ctx.fillRect(x, Math.min(y, this.height - 4), fan.size, fan.size);
     }
     ctx.globalAlpha = 1;
   }
 
   drawFloodlights(ctx, layout) {
+    const x0 = layout.cx - layout.pitchW / 2;
+    const x1 = layout.cx + layout.pitchW / 2;
+    const y0 = layout.cy - layout.pitchH / 2;
+    const y1 = layout.cy + layout.pitchH / 2;
+    const leftX = Math.max(22, x0 - 46);
+    const rightX = Math.min(this.width - 22, x1 + 46);
     const corners = [
-      { x: layout.cx - layout.pitchW / 2 - 34, y: layout.cy - layout.pitchH / 2 - 58, tx: layout.cx - layout.pitchW * 0.22, ty: layout.cy },
-      { x: layout.cx + layout.pitchW / 2 + 34, y: layout.cy - layout.pitchH / 2 - 58, tx: layout.cx + layout.pitchW * 0.22, ty: layout.cy },
-      { x: layout.cx - layout.pitchW / 2 - 34, y: layout.cy + layout.pitchH / 2 + 44, tx: layout.cx - layout.pitchW * 0.22, ty: layout.cy },
-      { x: layout.cx + layout.pitchW / 2 + 34, y: layout.cy + layout.pitchH / 2 + 44, tx: layout.cx + layout.pitchW * 0.22, ty: layout.cy },
+      { x: leftX, y: y0 + 34, tx: layout.cx - layout.pitchW * 0.22, ty: layout.cy, pole: -1 },
+      { x: rightX, y: y0 + 34, tx: layout.cx + layout.pitchW * 0.22, ty: layout.cy, pole: -1 },
+      { x: leftX, y: y1 - 34, tx: layout.cx - layout.pitchW * 0.22, ty: layout.cy, pole: 1 },
+      { x: rightX, y: y1 - 34, tx: layout.cx + layout.pitchW * 0.22, ty: layout.cy, pole: 1 },
     ];
     for (const lamp of corners) {
       const cone = ctx.createLinearGradient(lamp.x, lamp.y, lamp.tx, lamp.ty);
@@ -209,18 +251,18 @@ export class Renderer {
       ctx.lineTo(lamp.tx + layout.pitchW * 0.16, lamp.ty + layout.pitchH * 0.3);
       ctx.closePath();
       ctx.fill();
-      ctx.strokeStyle = 'rgba(160,190,230,0.55)';
+      ctx.strokeStyle = 'rgba(160,190,230,0.6)';
       ctx.lineWidth = 3;
       ctx.beginPath();
-      ctx.moveTo(lamp.x, lamp.y + 8);
-      ctx.lineTo(lamp.x, lamp.y + 34);
+      ctx.moveTo(lamp.x, lamp.y + lamp.pole * 8);
+      ctx.lineTo(lamp.x, lamp.y + lamp.pole * 30);
       ctx.stroke();
-      const glow = ctx.createRadialGradient(lamp.x, lamp.y, 2, lamp.x, lamp.y, 58);
+      const glow = ctx.createRadialGradient(lamp.x, lamp.y, 2, lamp.x, lamp.y, 46);
       glow.addColorStop(0, 'rgba(255,255,240,0.95)');
       glow.addColorStop(0.25, 'rgba(200,235,255,0.45)');
       glow.addColorStop(1, 'rgba(200,235,255,0)');
       ctx.fillStyle = glow;
-      ctx.fillRect(lamp.x - 60, lamp.y - 60, 120, 120);
+      ctx.fillRect(lamp.x - 48, lamp.y - 48, 96, 96);
       ctx.fillStyle = '#f4fbff';
       for (let r = 0; r < 2; r++) {
         for (let c = 0; c < 3; c++) {
@@ -255,6 +297,8 @@ export class Renderer {
     ctx.fillRect(x0, y0, layout.pitchW, layout.pitchH);
 
     const s = layout.scale;
+    const sx = layout.scaleX;
+    const sy = layout.scaleY;
     ctx.strokeStyle = 'rgba(245,252,255,0.92)';
     ctx.lineWidth = Math.max(2, s * 0.14);
     ctx.strokeRect(x0, y0, layout.pitchW, layout.pitchH);
@@ -263,30 +307,36 @@ export class Renderer {
     ctx.lineTo(layout.cx, y0 + layout.pitchH);
     ctx.stroke();
     ctx.beginPath();
-    ctx.arc(layout.cx, layout.cy, PITCH.centreRadius * s, 0, Math.PI * 2);
+    ctx.ellipse(layout.cx, layout.cy, PITCH.centreRadius * sx, PITCH.centreRadius * sy, 0, 0, Math.PI * 2);
     ctx.stroke();
     ctx.fillStyle = 'rgba(245,252,255,0.95)';
     ctx.beginPath();
     ctx.arc(layout.cx, layout.cy, 3.4, 0, Math.PI * 2);
     ctx.fill();
     for (const dir of [-1, 1]) {
-      const lineX = layout.cx + dir * PITCH.halfLength * s;
-      const boxX = dir < 0 ? lineX : lineX - PITCH.boxDepth * s;
-      ctx.strokeRect(boxX, layout.cy - PITCH.boxHalfWidth * s, PITCH.boxDepth * s, PITCH.boxHalfWidth * 2 * s);
+      const lineX = layout.cx + dir * PITCH.halfLength * sx;
+      const boxX = dir < 0 ? lineX : lineX - PITCH.boxDepth * sx;
+      ctx.strokeRect(boxX, layout.cy - PITCH.boxHalfWidth * sy, PITCH.boxDepth * sx, PITCH.boxHalfWidth * 2 * sy);
       const smallDepth = 4.5;
-      const smallX = dir < 0 ? lineX : lineX - smallDepth * s;
-      ctx.strokeRect(smallX, layout.cy - 6 * s, smallDepth * s, 12 * s);
+      const smallX = dir < 0 ? lineX : lineX - smallDepth * sx;
+      ctx.strokeRect(smallX, layout.cy - 6 * sy, smallDepth * sx, 12 * sy);
       const spot = this.toScreen(layout, dir * (PITCH.halfLength - PITCH.spotDistance), 0);
       ctx.beginPath();
       ctx.arc(spot.x, spot.y, 3, 0, Math.PI * 2);
       ctx.fill();
       ctx.beginPath();
-      ctx.arc(spot.x, spot.y, 5.2 * s, dir < 0 ? -0.95 : Math.PI - 0.95, dir < 0 ? 0.95 : Math.PI + 0.95);
+      ctx.ellipse(spot.x, spot.y, 5.2 * sx, 5.2 * sy, 0, dir < 0 ? -0.95 : Math.PI - 0.95, dir < 0 ? 0.95 : Math.PI + 0.95);
       ctx.stroke();
     }
+    // Corner arcs: quarter ellipses drawn inside the pitch only.
     for (const [cxSign, cySign] of [[-1, -1], [-1, 1], [1, -1], [1, 1]]) {
+      const start = Math.atan2(-cySign, -cxSign) - Math.PI / 4;
       ctx.beginPath();
-      ctx.arc(layout.cx + cxSign * PITCH.halfLength * s, layout.cy + cySign * PITCH.halfWidth * s, 1.4 * s, 0, Math.PI * 2);
+      ctx.ellipse(
+        layout.cx + cxSign * PITCH.halfLength * sx,
+        layout.cy + cySign * PITCH.halfWidth * sy,
+        1.4 * sx, 1.4 * sy, 0, start, start + Math.PI / 2,
+      );
       ctx.stroke();
     }
   }
@@ -294,10 +344,10 @@ export class Renderer {
   drawGoals(ctx, layout) {
     const s = layout.scale;
     for (const dir of [-1, 1]) {
-      const lineX = layout.cx + dir * PITCH.halfLength * s;
-      const backX = lineX + dir * PITCH.goalDepth * s;
-      const topY = layout.cy - PITCH.goalHalf * s;
-      const botY = layout.cy + PITCH.goalHalf * s;
+      const lineX = layout.cx + dir * PITCH.halfLength * layout.scaleX;
+      const backX = lineX + dir * PITCH.goalDepth * layout.scaleX;
+      const topY = layout.cy - PITCH.goalHalf * layout.scaleY;
+      const botY = layout.cy + PITCH.goalHalf * layout.scaleY;
       ctx.fillStyle = dir < 0 ? 'rgba(25,227,255,0.13)' : 'rgba(255,46,154,0.13)';
       ctx.fillRect(Math.min(lineX, backX), topY, Math.abs(backX - lineX), botY - topY);
       ctx.strokeStyle = 'rgba(230,245,255,0.4)';
@@ -342,7 +392,7 @@ export class Renderer {
       const pos = this.toScreen(layout, pt.x, pt.y);
       ctx.globalAlpha = clamp(1 - pt.age / pt.life, 0, 1);
       ctx.fillStyle = pt.colour;
-      const size = pt.size * layout.scale;
+      const size = Math.max(4.5, pt.size * layout.scale * 2.0);
       ctx.fillRect(pos.x - size / 2, pos.y - size / 2, size, size * 0.62);
     }
     ctx.globalAlpha = 1;
@@ -355,7 +405,7 @@ export class Renderer {
       const pos = this.toScreen(layout, p.x, p.y);
       const team = TEAMS[p.team];
       const hop = (p.celebrateHop || 0) * s;
-      const r = Math.max(10, s * 0.62);
+      const r = Math.max(13, s * 0.92);
       ctx.fillStyle = 'rgba(0,0,0,0.38)';
       ctx.beginPath();
       ctx.ellipse(pos.x + 3, pos.y + r * 0.72, r * 0.95, r * 0.34, 0, 0, Math.PI * 2);
@@ -468,7 +518,7 @@ export class Renderer {
     ctx.beginPath();
     ctx.ellipse(pos.x + lift * 0.35, pos.y + 4, Math.max(5, s * 0.3), Math.max(2.4, s * 0.13), 0, 0, Math.PI * 2);
     ctx.fill();
-    const r = Math.max(6.5, s * (0.3 + ball.z * 0.045));
+    const r = Math.max(10, s * (0.52 + ball.z * 0.05));
     const grad = ctx.createRadialGradient(pos.x - r * 0.35, pos.y - lift - r * 0.4, r * 0.2, pos.x, pos.y - lift, r * 1.2);
     grad.addColorStop(0, '#ffffff');
     grad.addColorStop(0.75, '#e8eef7');
@@ -526,14 +576,17 @@ export class Renderer {
       ctx.fillText(cell.text, cursor + cell.w / 2, y + h / 2 - 2);
       cursor += cell.w;
     }
-    const tag = ui.demo ? 'DEMO' : state.difficulty.toUpperCase();
-    ctx.font = '800 11px ' + FONT;
-    const tagW = ctx.measureText(tag).width + 20;
-    ctx.fillStyle = 'rgba(4,9,22,0.78)';
-    roundRect(ctx, this.width / 2 - tagW / 2, y + h + 7, tagW, 20, 10);
+    const tag = ui.demo && !ui.shot ? 'DEMO' : 'DIFFICULTY · ' + state.difficulty.toUpperCase();
+    ctx.font = '800 13px ' + FONT;
+    const tagW = ctx.measureText(tag).width + 24;
+    ctx.fillStyle = 'rgba(4,9,22,0.86)';
+    roundRect(ctx, this.width / 2 - tagW / 2, y + h + 6, tagW, 24, 12);
     ctx.fill();
+    ctx.strokeStyle = 'rgba(140,200,255,0.35)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
     ctx.fillStyle = '#bfe3ff';
-    ctx.fillText(tag, this.width / 2, y + h + 17.5);
+    ctx.fillText(tag, this.width / 2, y + h + 18.5);
   }
 
   drawBanner(ctx, state) {
@@ -575,12 +628,12 @@ export class Renderer {
   }
 
   drawTitle(ctx, layout, state, ui) {
-    const veil = ctx.createLinearGradient(0, 0, 0, this.height * 0.72);
-    veil.addColorStop(0, 'rgba(3,6,16,0.82)');
-    veil.addColorStop(0.62, 'rgba(3,6,16,0.42)');
-    veil.addColorStop(1, 'rgba(3,6,16,0)');
+    const veil = ctx.createLinearGradient(0, 0, 0, this.height);
+    veil.addColorStop(0, 'rgba(3,6,16,0.8)');
+    veil.addColorStop(0.62, 'rgba(3,6,16,0.58)');
+    veil.addColorStop(1, 'rgba(3,6,16,0.5)');
     ctx.fillStyle = veil;
-    ctx.fillRect(0, 0, this.width, this.height * 0.72);
+    ctx.fillRect(0, 0, this.width, this.height);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const cx = this.width / 2;
@@ -588,16 +641,16 @@ export class Renderer {
     ctx.shadowColor = '#19e3ff';
     ctx.shadowBlur = 30;
     ctx.fillStyle = '#ffffff';
-    ctx.fillText('MIDNIGHT CUP', cx, this.height * 0.185);
+    ctx.fillText('MIDNIGHT CUP', cx, this.height * 0.212);
     ctx.shadowBlur = 0;
     ctx.font = '800 21px ' + FONT;
     ctx.fillStyle = '#bfe3ff';
-    ctx.fillText('5 v 5  NEON FOOTBALL UNDER THE FLOODLIGHTS', cx, this.height * 0.185 + 62);
+    ctx.fillText('5 v 5  NEON FOOTBALL UNDER THE FLOODLIGHTS', cx, this.height * 0.212 + 62);
 
     ctx.font = '900 27px ' + FONT;
     const left = TEAMS[0].name;
     const right = TEAMS[1].name;
-    const vsY = this.height * 0.185 + 112;
+    const vsY = this.height * 0.212 + 112;
     ctx.fillStyle = TEAMS[0].colour;
     ctx.fillText(left, cx - ctx.measureText(left).width / 2 - 52, vsY);
     ctx.fillStyle = '#ffffff';
@@ -642,9 +695,14 @@ export class Renderer {
     this.regions.push({ kind: 'start', x: cx - startW / 2, y: startY - 30, w: startW, h: 60 });
 
     ctx.font = '700 16.5px ' + FONT;
-    ctx.fillStyle = 'rgba(220,238,255,0.94)';
-    ctx.fillText('WASD / Arrows move   ·   Hold SPACE to shoot   ·   X pass / tackle   ·   SHIFT sprint   ·   Click a team-mate to pass', cx, startY + 62);
-    if (ui.demo) {
+    const help = 'WASD / Arrows move   ·   Hold SPACE to shoot   ·   X pass / tackle   ·   SHIFT sprint   ·   Click a team-mate to pass';
+    const helpW = Math.min(this.width - 48, ctx.measureText(help).width + 44);
+    ctx.fillStyle = 'rgba(4,9,22,0.88)';
+    roundRect(ctx, cx - helpW / 2, startY + 44, helpW, 36, 18);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(220,238,255,0.97)';
+    ctx.fillText(help, cx, startY + 62.5);
+    if (ui.demo && !ui.shot) {
       ctx.font = '800 15px ' + FONT;
       ctx.fillStyle = '#ffe95e';
       ctx.fillText('DEMO MATCH RUNNING — PRESS ANY KEY TO PLAY', cx, startY + 92);
@@ -655,11 +713,11 @@ export class Renderer {
   drawFullTime(ctx, state) {
     ctx.fillStyle = 'rgba(3,6,16,0.55)';
     ctx.fillRect(0, 0, this.width, this.height);
-    const cardW = Math.min(640, this.width * 0.86);
-    const cardH = 452;
+    const cardW = Math.min(680, this.width * 0.88);
+    const cardH = 472;
     const x = this.width / 2 - cardW / 2;
-    const y = this.height / 2 - cardH / 2 + 18;
-    ctx.fillStyle = 'rgba(6,13,30,0.94)';
+    const y = Math.max(116, this.height / 2 - cardH / 2 + 18);
+    ctx.fillStyle = 'rgba(6,13,30,0.96)';
     roundRect(ctx, x, y, cardW, cardH, 26);
     ctx.fill();
     ctx.strokeStyle = 'rgba(140,200,255,0.5)';
@@ -672,55 +730,59 @@ export class Renderer {
     ctx.shadowColor = '#ffe95e';
     ctx.shadowBlur = 24;
     ctx.fillStyle = '#ffffff';
-    ctx.fillText('FULL TIME', cx, y + 56);
+    ctx.fillText('FULL TIME', cx, y + 52);
     ctx.shadowBlur = 0;
-    // Trophy: a simple gold cup drawn over the score.
-    drawTrophy(ctx, cx, y + 118, 30);
-    ctx.font = '900 30px ' + FONT;
-    ctx.fillStyle = TEAMS[0].colour;
-    ctx.fillText(TEAMS[0].name, cx - 190, y + 172);
-    ctx.fillStyle = TEAMS[1].colour;
-    ctx.fillText(TEAMS[1].name, cx + 190, y + 172);
+    drawTrophy(ctx, cx, y + 112, 30);
+    // Team names fitted into their half of the card, centred in it.
+    const colW = cardW / 2 - 40;
+    for (const team of TEAMS) {
+      let size = 30;
+      ctx.font = '900 ' + size + 'px ' + FONT;
+      while (ctx.measureText(team.name).width > colW && size > 16) {
+        size -= 1;
+        ctx.font = '900 ' + size + 'px ' + FONT;
+      }
+      ctx.fillStyle = team.colour;
+      ctx.fillText(team.name, cx + (team.id === 0 ? -cardW / 4 : cardW / 4), y + 162);
+    }
     ctx.font = '900 76px ' + FONT;
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(state.score[0] + ' - ' + state.score[1], cx, y + 228);
+    ctx.fillText(state.score[0] + ' - ' + state.score[1], cx, y + 218);
     const winner = state.score[0] === state.score[1]
       ? 'HONOURS EVEN UNDER THE LIGHTS'
       : (state.score[0] > state.score[1] ? TEAMS[0].name : TEAMS[1].name) + ' LIFT THE MIDNIGHT CUP';
     ctx.font = '800 18px ' + FONT;
     ctx.fillStyle = '#ffe95e';
-    ctx.fillText(winner, cx, y + 276);
-    // Scorers, two columns.
-    ctx.font = '700 16px ' + FONT;
-    const colX = [cx - 190, cx + 190];
-    const rows = [0, 0];
-    for (const goal of state.scorers) {
-      ctx.fillStyle = TEAMS[goal.team].colour;
-      ctx.fillText(goal.name + '  ' + goal.minute + (goal.ownGoal ? ' OG' : ''), colX[goal.team], y + 308 + rows[goal.team] * 23);
-      rows[goal.team] += 1;
-    }
+    ctx.fillText(winner, cx, y + 264);
+    // Scorers centred under the score.
+    ctx.font = '700 17px ' + FONT;
     if (state.scorers.length === 0) {
       ctx.fillStyle = '#bfe3ff';
-      ctx.fillText('A goalless classic — the keepers take the plaudits', cx, y + 308);
+      ctx.fillText('A goalless classic — the keepers take the plaudits', cx, y + 298);
+    } else {
+      state.scorers.forEach((goal, i) => {
+        ctx.fillStyle = TEAMS[goal.team].colour;
+        ctx.fillText(goal.name + '  ' + goal.minute + (goal.ownGoal ? ' OG' : ''), cx, y + 298 + i * 24);
+      });
     }
     const star = playerOfMatch(state);
     ctx.font = '800 17px ' + FONT;
     ctx.fillStyle = '#ffffff';
-    ctx.fillText('PLAYER OF THE MATCH:  ' + star.name + ' (' + TEAMS[star.team].short + ')  ' + star.rating.toFixed(1), cx, y + cardH - 86);
+    ctx.fillText('PLAYER OF THE MATCH:  ' + star.name + ' (' + TEAMS[star.team].short + ')  ' + star.rating.toFixed(1), cx, y + 348);
     const possTotal = Math.max(1, state.stats.possession[0] + state.stats.possession[1]);
     const poss = Math.round((state.stats.possession[0] / possTotal) * 100);
     ctx.font = '700 15px ' + FONT;
     ctx.fillStyle = '#9fc4e8';
-    ctx.fillText('Shots ' + state.stats.shots[0] + ' - ' + state.stats.shots[1] + '    ·    Possession ' + poss + '% - ' + (100 - poss) + '%    ·    Saves ' + state.stats.saves[0] + ' - ' + state.stats.saves[1], cx, y + cardH - 58);
+    ctx.fillText('Shots ' + state.stats.shots[0] + ' - ' + state.stats.shots[1] + '    ·    Possession ' + poss + '% - ' + (100 - poss) + '%    ·    Saves ' + state.stats.saves[0] + ' - ' + state.stats.saves[1], cx, y + 380);
     const btnW = 270;
-    const btnY = y + cardH - 34;
+    const btnY = y + 428;
     ctx.fillStyle = '#19e3ff';
-    roundRect(ctx, cx - btnW / 2, btnY - 22, btnW, 44, 22);
+    roundRect(ctx, cx - btnW / 2, btnY - 26, btnW, 52, 26);
     ctx.fill();
     ctx.font = '900 20px ' + FONT;
     ctx.fillStyle = '#04222e';
     ctx.fillText('PLAY AGAIN', cx, btnY + 1);
-    this.regions.push({ kind: 'restart', x: cx - btnW / 2, y: btnY - 22, w: btnW, h: 44 });
+    this.regions.push({ kind: 'restart', x: cx - btnW / 2, y: btnY - 26, w: btnW, h: 52 });
   }
 
   drawHint(ctx, ui) {
